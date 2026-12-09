@@ -187,3 +187,35 @@ mod tests {
         assert_ne!(x.next_u64(), z.next_u64());
     }
 }
+
+/// Pure splitmix64 finalizer (by value). Used by experimental environment
+/// perturbations (Phase 4) so both experimental arms receive byte-identical
+/// layouts from the same seed WITHOUT consuming the simulation RNG stream.
+pub fn mix64(mut z: u64) -> u64 {
+    z = z.wrapping_add(0x9E3779B97F4A7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+/// Deterministic value in [0, 1) from (seed, tag, index).
+pub fn det_unit(seed: u64, tag: u64, i: u64) -> f32 {
+    let h = mix64(seed ^ mix64(tag.wrapping_mul(0x9E3779B97F4A7C15) ^ i));
+    ((h >> 40) as f32) / ((1u64 << 24) as f32)
+}
+
+#[cfg(test)]
+mod det_tests {
+    use super::*;
+
+    #[test]
+    fn det_unit_is_deterministic_and_bounded() {
+        for i in 0..64 {
+            let a = det_unit(42, 1, i);
+            assert_eq!(a, det_unit(42, 1, i));
+            assert!((0.0..1.0).contains(&a));
+        }
+        assert_ne!(det_unit(42, 1, 5), det_unit(43, 1, 5));
+        assert_ne!(det_unit(42, 1, 5), det_unit(42, 2, 5));
+    }
+}

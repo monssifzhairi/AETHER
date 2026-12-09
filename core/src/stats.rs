@@ -57,7 +57,18 @@ pub struct StatsTracker {
     pub action_counts: [u64; 10],
     /// Cumulative goal histogram.
     pub goal_counts: [u64; 8],
+    /// Telemetry marks: cumulative counts at perturbation boundaries and
+    /// every `goal_mark_interval` ticks (Phase-4 windowed analysis).
+    /// Pure telemetry — never read by simulation logic.
+    pub goal_marks: Vec<CountsMark>,
     pairs_sampled_per_tick: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CountsMark {
+    pub tick: u64,
+    pub goals: [u64; 8],
+    pub actions: [u64; 10],
 }
 
 impl StatsTracker {
@@ -69,8 +80,20 @@ impl StatsTracker {
             gene_variance: vec![0.0; GENE_COUNT],
             action_counts: [0; 10],
             goal_counts: [0; 8],
+            goal_marks: Vec::new(),
             pairs_sampled_per_tick: 256,
         }
+    }
+
+    /// Record cumulative goal/action counts at this tick (telemetry only).
+    pub fn push_mark(&mut self, tick: u64) {
+        let goals = self.goal_counts;
+        let actions = self.action_counts;
+        self.goal_marks.push(CountsMark {
+            tick,
+            goals,
+            actions,
+        });
     }
 
     /// Mean normalized pairwise genome distance in [0,1].

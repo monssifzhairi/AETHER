@@ -225,6 +225,29 @@ fn run_headless(args: &Args, cfg: &SimConfig, world: &mut World) {
                 .collect(),
         )
     });
+    summary.push(
+        "goal_marks",
+        Value::Arr(
+            world
+                .stats
+                .goal_marks
+                .iter()
+                .map(|m| {
+                    let mut o = Value::obj();
+                    o.push("tick", Value::num(m.tick as f64));
+                    o.push(
+                        "g",
+                        Value::Arr(m.goals.iter().map(|c| Value::num(*c as f64)).collect()),
+                    );
+                    o.push(
+                        "a",
+                        Value::Arr(m.actions.iter().map(|c| Value::num(*c as f64)).collect()),
+                    );
+                    o
+                })
+                .collect(),
+        ),
+    );
     summary.push("run_id", Value::num(persist.run_id() as f64));
     println!("{}", summary.to_string());
 }

@@ -53,6 +53,30 @@ pub struct SimConfig {
     // Phase-3 memory ablation experiment; see docs/MEMORY_ABLATION_REPORT.md.
     pub memory_ablated: bool,
 
+    // environmental perturbations (Phase 4; default: none — behavior-
+    // preserving). All schedules are tick-exact and use deterministic
+    // hash placement (no sim-RNG draws), so both experimental arms
+    // receive identical environments. See docs/ENVIRONMENTAL_
+    // GENERALIZATION_REPORT.md.
+    /// 0 = off; else tick at which every resource node relocates.
+    pub relocate_at: u64,
+    /// 0 = off; else tick from which a deterministic FRACTION of resource
+    /// nodes are held at amount 0 (regrowth and corpse nutrients are
+    /// overridden for those nodes until restore/end). Node selection is
+    /// hash(seed, id) so both arms deplete identical nodes. 1.0 = every
+    /// node (complete blackout — pilot showed extinction in <2000 ticks);
+    /// default 0.75 = severe but survivable scarcity.
+    pub deplete_at: u64,
+    /// Fraction of nodes held empty while depleted, in (0, 1].
+    pub deplete_fraction: f32,
+    /// 0 = off; else tick at which all resource amounts restore to max.
+    pub restore_at: u64,
+    /// "default" (rejection-sampled scatter) or "clustered" (3 clusters).
+    pub resource_layout: String,
+    /// 0 = off; else push cumulative goal/action count marks every N ticks
+    /// (telemetry for windowed phase analysis).
+    pub goal_mark_interval: u64,
+
     // space / physics
     pub spatial_cell: f32,
     pub separation_strength: f32,
@@ -103,6 +127,12 @@ impl Default for SimConfig {
             mutation_scale: 1.0,
             gene_init: Vec::new(),
             memory_ablated: false,
+            relocate_at: 0,
+            deplete_at: 0,
+            deplete_fraction: 0.75,
+            restore_at: 0,
+            resource_layout: "default".to_string(),
+            goal_mark_interval: 0,
 
             spatial_cell: 32.0,
             separation_strength: 0.6,
@@ -182,6 +212,28 @@ impl SimConfig {
                 "base_ticks_per_second" => cfg.base_ticks_per_second = num64(val, k)?,
                 "event_history" => cfg.event_history = int(val, k)? as usize,
                 "memory_ablated" => cfg.memory_ablated = bln(val, k)?,
+                "relocate_at" => cfg.relocate_at = int(val, k)? as u64,
+                "deplete_at" => cfg.deplete_at = int(val, k)? as u64,
+                "deplete_fraction" => {
+                    let f = num(val, k)?;
+                    if !(0.0..=1.0).contains(&f) {
+                        return Err("deplete_fraction must be in [0,1]".into());
+                    }
+                    cfg.deplete_fraction = f;
+                }
+                "restore_at" => cfg.restore_at = int(val, k)? as u64,
+                "resource_layout" => {
+                    let s = val
+                        .as_str()
+                        .ok_or_else(|| "config key 'resource_layout' must be a string".to_string())?;
+                    if s != "default" && s != "clustered" {
+                        return Err(format!(
+                            "resource_layout must be \"default\" or \"clustered\", got '{s}'"
+                        ));
+                    }
+                    cfg.resource_layout = s.to_string();
+                }
+                "goal_mark_interval" => cfg.goal_mark_interval = int(val, k)? as u64,
                 other => return Err(format!("unknown config key '{other}'")),
             }
         }
@@ -207,6 +259,15 @@ impl SimConfig {
         }
         if self.learning_interval == 0 {
             return Err("learning_interval must be >= 1".into());
+        }
+        if self.restore_at > 0 && self.deplete_at == 0 {
+            return Err("restore_at requires deplete_at".into());
+        }
+        if self.deplete_at > 0 && (self.deplete_fraction <= 0.0 || self.deplete_fraction > 1.0) {
+            return Err("deplete_fraction must be in (0,1]".into());
+        }
+        if self.restore_at > 0 && self.restore_at <= self.deplete_at {
+            return Err("restore_at must be > deplete_at".into());
         }
         Ok(())
     }
@@ -262,6 +323,12 @@ impl SimConfig {
         v.push("base_ticks_per_second", Value::num(self.base_ticks_per_second));
         v.push("event_history", Value::num(self.event_history as f64));
         v.push("memory_ablated", Value::Bool(self.memory_ablated));
+        v.push("relocate_at", Value::num(self.relocate_at as f64));
+        v.push("deplete_at", Value::num(self.deplete_at as f64));
+        v.push("deplete_fraction", Value::num(self.deplete_fraction as f64));
+        v.push("restore_at", Value::num(self.restore_at as f64));
+        v.push("resource_layout", Value::str(&self.resource_layout));
+        v.push("goal_mark_interval", Value::num(self.goal_mark_interval as f64));
         v
     }
 }
@@ -352,6 +419,61 @@ mod ablation_flag_tests {
         assert!(c2.memory_ablated);
         // Wrong type is a hard error (no silent coercion).
         let v = json::parse(r#"{"memory_ablated": "yes"}"#).unwrap();
+        assert!(SimConfig::from_json(&v).is_err());
+    }
+}
+
+#[cfg(test)]
+mod perturbation_config_tests {
+    use super::*;
+
+    #[test]
+    fn perturbations_default_off() {
+        let d = SimConfig::default();
+        assert_eq!(d.relocate_at, 0);
+        assert_eq!(d.deplete_at, 0);
+        assert_eq!(d.restore_at, 0);
+        assert_eq!(d.resource_layout, "default");
+        assert_eq!(d.goal_mark_interval, 0);
+        // Absent keys parse to defaults: existing configs keep working.
+        let v = json::parse(r#"{"seed": 3}"#).unwrap();
+        let c = SimConfig::from_json(&v).unwrap();
+        assert_eq!(c.relocate_at, 0);
+        assert_eq!(c.resource_layout, "default");
+    }
+
+    #[test]
+    fn perturbation_json_roundtrip_and_validation() {
+        let v = json::parse(
+            r#"{"relocate_at": 6000, "deplete_at": 100, "restore_at": 500,
+                 "resource_layout": "clustered", "goal_mark_interval": 500}"#,
+        )
+        .unwrap();
+        let c = SimConfig::from_json(&v).unwrap();
+        assert_eq!(c.relocate_at, 6000);
+        assert_eq!(c.deplete_at, 100);
+        assert_eq!(c.restore_at, 500);
+        assert_eq!(c.resource_layout, "clustered");
+        assert_eq!(c.goal_mark_interval, 500);
+        let c2 = SimConfig::from_json(&c.to_json()).unwrap();
+        assert_eq!(c2.relocate_at, 6000);
+        assert_eq!(c2.resource_layout, "clustered");
+
+        // Invalid layout is a hard error.
+        let v = json::parse(r#"{"resource_layout": "striped"}"#).unwrap();
+        assert!(SimConfig::from_json(&v).is_err());
+        // restore without deplete is rejected.
+        let v = json::parse(r#"{"restore_at": 500}"#).unwrap();
+        assert!(SimConfig::from_json(&v).is_err());
+        // restore before deplete is rejected.
+        let v = json::parse(r#"{"deplete_at": 500, "restore_at": 100}"#).unwrap();
+        assert!(SimConfig::from_json(&v).is_err());
+        // fraction roundtrip + range check
+        let v = json::parse(r#"{"deplete_at": 100, "deplete_fraction": 1.0}"#).unwrap();
+        let c = SimConfig::from_json(&v).unwrap();
+        assert_eq!(c.deplete_fraction, 1.0);
+        assert_eq!(SimConfig::default().deplete_fraction, 0.75);
+        let v = json::parse(r#"{"deplete_at": 100, "deplete_fraction": 1.5}"#).unwrap();
         assert!(SimConfig::from_json(&v).is_err());
     }
 }
