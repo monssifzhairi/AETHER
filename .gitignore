@@ -25,3 +25,6 @@ __pycache__/
 .idea/
 .vscode/
 *.swp
+
+# TS incremental build artifact
+web/tsconfig.tsbuildinfo
