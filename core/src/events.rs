@@ -15,6 +15,11 @@ pub enum EventKind {
     Signal,
     Attack,
     Maturity,
+    /// Successful resource consumption with exact position + take amount.
+    /// Arm-independent telemetry for the memory-ablation metrics
+    /// (rediscovery intervals, returns, intake) — emitted for every
+    /// successful Eat/Drink regardless of memory state.
+    Consume,
 }
 
 impl EventKind {
@@ -27,6 +32,7 @@ impl EventKind {
             EventKind::Signal => "signal",
             EventKind::Attack => "attack",
             EventKind::Maturity => "maturity",
+            EventKind::Consume => "consume",
         }
     }
 
@@ -39,6 +45,7 @@ impl EventKind {
             "signal" => EventKind::Signal,
             "attack" => EventKind::Attack,
             "maturity" => EventKind::Maturity,
+            "consume" => EventKind::Consume,
             _ => return None,
         })
     }

@@ -104,6 +104,12 @@ pub struct SocialTag {
 
 #[derive(Clone, Debug)]
 pub struct Memory {
+    /// Phase-3 experimental ablation: when true, all spatial-cache and
+    /// episodic writes are inert (the cache/episodes stay at their initial
+    /// empty state forever), so no read path can observe remembered data.
+    /// Social tags (`tag`/`social`) are NOT ablated — they are a separate
+    /// mechanism held constant across experimental arms.
+    pub ablated: bool,
     pub episodes: Vec<Episode>,
     pub capacity: usize,
     pub spatial: SpatialCache,
@@ -118,6 +124,7 @@ pub struct Memory {
 impl Memory {
     pub fn new(capacity: usize) -> Memory {
         Memory {
+            ablated: false,
             episodes: Vec::with_capacity(capacity.min(64)),
             capacity: capacity.max(4),
             spatial: SpatialCache::new(),
@@ -130,7 +137,16 @@ impl Memory {
     }
 
     /// Push an episode; evict the least salient when at capacity.
+    /// Single chokepoint for ALL spatial-cache and episodic writes
+    /// (spatial.food/water are assigned only in this fn; episodes are
+    /// pushed only here). When `ablated`, nothing accumulates: the cache
+    /// and episodic ring stay empty, so every downstream read
+    /// (freshness, goal features, goal_target memory fallback) returns
+    /// its empty-state default by construction.
     pub fn remember(&mut self, ep: Episode) {
+        if self.ablated {
+            return;
+        }
         match ep.kind {
             MemKind::FoundFood => {
                 self.spatial.food = Some((ep.x, ep.y, ep.tick));
@@ -223,6 +239,7 @@ impl Memory {
 
     pub fn to_json(&self, now: u64) -> Value {
         let mut o = Value::obj();
+        o.push("ablated", Value::Bool(self.ablated));
         o.push("episodes", Value::num(self.episodes.len() as f64));
         o.push("food_fresh", Value::num(self.spatial.food_freshness(now) as f64));
         o.push("water_fresh", Value::num(self.spatial.water_freshness(now) as f64));
@@ -308,5 +325,67 @@ mod tests {
             m.decay(t);
         }
         assert!(m.episodes.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ablation_tests {
+    use super::*;
+
+    fn ep(kind: MemKind, tick: u64, sal: f32) -> Episode {
+        Episode {
+            tick,
+            kind,
+            salience: sal,
+            x: 10.0,
+            y: 20.0,
+            target: 0,
+            value: 0.5,
+        }
+    }
+
+    #[test]
+    fn ablated_remember_accumulates_nothing() {
+        let mut m = Memory::new(10);
+        assert!(!m.ablated, "default must be memory-enabled");
+        m.ablated = true;
+        for t in 0..30u64 {
+            m.remember(ep(MemKind::FoundFood, t, 1.0));
+            m.remember(ep(MemKind::FoundWater, t, 1.0));
+            m.remember(ep(MemKind::Ate, t, 0.9));
+            m.remember(ep(MemKind::Attacked, t, 0.8));
+            m.remember(ep(MemKind::Signal, t, 0.3));
+            m.remember(ep(MemKind::SawOrganism, t, 0.25));
+        }
+        assert!(m.spatial.food.is_none(), "no spatial food entry");
+        assert!(m.spatial.water.is_none(), "no spatial water entry");
+        assert!(m.episodes.is_empty(), "no episodic entries");
+        assert_eq!(m.n_food_found, 0);
+        assert_eq!(m.n_attacks_received, 0);
+        assert_eq!(m.n_signals_received, 0);
+        assert_eq!(m.spatial.food_freshness(1000), 0.0);
+        assert_eq!(m.spatial.water_freshness(1000), 0.0);
+        assert_eq!(m.salience_mean(), 0.0);
+        assert_eq!(m.recent_count(MemKind::Ate, 1000, 1000), 0);
+    }
+
+    #[test]
+    fn ablated_social_tags_remain_active() {
+        // Documented boundary: social tags are NOT part of the spatial /
+        // episodic ablation and stay functional in both arms.
+        let mut m = Memory::new(10);
+        m.ablated = true;
+        m.tag(9, 0.5, 100);
+        assert!((m.tag_value(9) - 0.5).abs() < 1e-6);
+        assert_eq!(m.friendly_count(), 1);
+    }
+
+    #[test]
+    fn non_ablated_memory_still_accumulates() {
+        let mut m = Memory::new(10);
+        m.remember(ep(MemKind::FoundFood, 100, 1.0));
+        assert!(m.spatial.food.is_some());
+        assert!(!m.episodes.is_empty());
+        assert_eq!(m.n_food_found, 1);
     }
 }

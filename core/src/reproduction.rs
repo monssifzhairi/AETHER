@@ -95,7 +95,8 @@ pub fn courtship_pass(
         let id = *next_id;
         *next_id += 1;
         let generation = a.generation.max(b.generation) + 1;
-        let child = Organism::new(id, cx, cy, tick, generation, [a.id, b.id], child_genome, rng);
+        let mut child = Organism::new(id, cx, cy, tick, generation, [a.id, b.id], child_genome, rng);
+        child.memory.ablated = cfg.memory_ablated;
         births.push((ai, bi, cost_a, cost_b, child));
     }
 

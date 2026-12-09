@@ -47,6 +47,12 @@ pub struct SimConfig {
     pub mutation_scale: f64,        // global multiplier on genome mutation
     pub gene_init: Vec<(String, f64)>, // force initial gene values (experiments)
 
+    // experiment toggles (default off: behavior-preserving)
+    // When true, spatial-cache and episodic memory writes are inert for
+    // every organism (social tags remain active). Used only by the
+    // Phase-3 memory ablation experiment; see docs/MEMORY_ABLATION_REPORT.md.
+    pub memory_ablated: bool,
+
     // space / physics
     pub spatial_cell: f32,
     pub separation_strength: f32,
@@ -96,6 +102,7 @@ impl Default for SimConfig {
 
             mutation_scale: 1.0,
             gene_init: Vec::new(),
+            memory_ablated: false,
 
             spatial_cell: 32.0,
             separation_strength: 0.6,
@@ -174,6 +181,7 @@ impl SimConfig {
                 "send_hz" => cfg.send_hz = num64(val, k)?,
                 "base_ticks_per_second" => cfg.base_ticks_per_second = num64(val, k)?,
                 "event_history" => cfg.event_history = int(val, k)? as usize,
+                "memory_ablated" => cfg.memory_ablated = bln(val, k)?,
                 other => return Err(format!("unknown config key '{other}'")),
             }
         }
@@ -253,8 +261,14 @@ impl SimConfig {
         v.push("send_hz", Value::num(self.send_hz));
         v.push("base_ticks_per_second", Value::num(self.base_ticks_per_second));
         v.push("event_history", Value::num(self.event_history as f64));
+        v.push("memory_ablated", Value::Bool(self.memory_ablated));
         v
     }
+}
+
+fn bln(v: &Value, key: &str) -> Result<bool, String> {
+    v.as_bool()
+        .ok_or_else(|| format!("config key '{key}' must be a boolean"))
 }
 
 fn num(v: &Value, key: &str) -> Result<f32, String> {
@@ -312,5 +326,32 @@ mod tests {
         let v = json::parse(r#"{"gene_init": [["plasticity", 0.9]]}"#).unwrap();
         let cfg = SimConfig::from_json(&v).unwrap();
         assert_eq!(cfg.gene_init, vec![("plasticity".to_string(), 0.9)]);
+    }
+}
+
+#[cfg(test)]
+mod ablation_flag_tests {
+    use super::*;
+
+    #[test]
+    fn default_is_memory_enabled() {
+        assert!(!SimConfig::default().memory_ablated);
+    }
+
+    #[test]
+    fn from_json_toggles_and_defaults() {
+        // Absent key -> default (false): existing configs keep working.
+        let v = json::parse(r#"{"seed": 7}"#).unwrap();
+        assert!(!SimConfig::from_json(&v).unwrap().memory_ablated);
+        // Explicit ablation.
+        let v = json::parse(r#"{"memory_ablated": true}"#).unwrap();
+        let c = SimConfig::from_json(&v).unwrap();
+        assert!(c.memory_ablated);
+        // Round-trip through to_json.
+        let c2 = SimConfig::from_json(&c.to_json()).unwrap();
+        assert!(c2.memory_ablated);
+        // Wrong type is a hard error (no silent coercion).
+        let v = json::parse(r#"{"memory_ablated": "yes"}"#).unwrap();
+        assert!(SimConfig::from_json(&v).is_err());
     }
 }

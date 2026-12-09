@@ -200,7 +200,8 @@ impl World {
             }
             let id = self.next_id;
             self.next_id += 1;
-            let org = Organism::new(id, x, y, 0, 0, [0, 0], genome, &self.rng);
+            let mut org = Organism::new(id, x, y, 0, 0, [0, 0], genome, &self.rng);
+            org.memory.ablated = self.cfg.memory_ablated;
             self.events.push(
                 0,
                 EventKind::Birth,
@@ -771,6 +772,18 @@ fn apply_action(
                 org.vitals.hunger = (org.vitals.hunger - take * 0.85).max(0.0);
                 org.vitals.energy = (org.vitals.energy + take * 1.0).min(100.0);
                 fx.ate = take;
+                {
+                    let name = org.name.clone();
+                    events.push(
+                        tick,
+                        EventKind::Consume,
+                        org.id,
+                        None,
+                        rx,
+                        ry,
+                        format!("{name} ate food (take={take:.1})"),
+                    );
+                }
                 // discovery if this location is far from remembered food
                 let known = org.memory.spatial.food;
                 let far = known
@@ -845,6 +858,18 @@ fn apply_action(
                 org.vitals.thirst = (org.vitals.thirst - take * 0.85).max(0.0);
                 org.vitals.energy = (org.vitals.energy + take * 0.3).min(100.0);
                 fx.drank = take;
+                {
+                    let name = org.name.clone();
+                    events.push(
+                        tick,
+                        EventKind::Consume,
+                        org.id,
+                        None,
+                        rx,
+                        ry,
+                        format!("{name} drank water (take={take:.1})"),
+                    );
+                }
                 let known = org.memory.spatial.water;
                 let far = known
                     .map(|(mx, my, _)| (mx - rx).powi(2) + (my - ry).powi(2) > 140.0 * 140.0)
@@ -1205,5 +1230,174 @@ mod b3_b8_tests {
             &world.spatial, &mut world.events, &world.cfg, &mut rng, 160, &obs,
         );
         assert_eq!(signal_events(&world), base + 2, "cooldown expired");
+    }
+}
+
+#[cfg(test)]
+mod memory_ablation_tests {
+    use super::*;
+    use crate::config::SimConfig;
+
+    fn same_vitals(a: &Organism, b: &Organism) -> bool {
+        let (x, y) = (&a.vitals, &b.vitals);
+        x.hunger == y.hunger
+            && x.thirst == y.thirst
+            && x.fatigue == y.fatigue
+            && x.energy == y.energy
+            && x.health == y.health
+    }
+
+    /// Requirement: identical initial genomes, states, environment,
+    /// resource positions and RNG stream — the flag itself must not
+    /// perturb anything at t=0.
+    #[test]
+    fn ablation_preserves_initial_state_exactly() {
+        let mut ca = SimConfig::default();
+        ca.seed = 77;
+        let mut cb = ca.clone();
+        cb.memory_ablated = true;
+
+        let mut wa = World::new(ca);
+        wa.spawn_initial();
+        let mut wb = World::new(cb);
+        wb.spawn_initial();
+
+        assert_eq!(wa.resources.len(), wb.resources.len());
+        for (ra, rb) in wa.resources.iter().zip(wb.resources.iter()) {
+            assert_eq!(ra.id, rb.id);
+            assert_eq!(ra.kind, rb.kind);
+            assert_eq!(ra.x, rb.x);
+            assert_eq!(ra.y, rb.y);
+            assert_eq!(ra.amount, rb.amount);
+            assert_eq!(ra.max_amount, rb.max_amount);
+        }
+        assert_eq!(wa.organisms.len(), wb.organisms.len());
+        for (oa, ob) in wa.organisms.iter().zip(wb.organisms.iter()) {
+            assert_eq!(oa.id, ob.id);
+            assert_eq!(oa.name, ob.name);
+            assert_eq!(oa.x, ob.x);
+            assert_eq!(oa.y, ob.y);
+            assert_eq!(oa.heading, ob.heading);
+            assert_eq!(oa.generation, ob.generation);
+            assert_eq!(format!("{:?}", oa.genome), format!("{:?}", ob.genome));
+            assert!(same_vitals(oa, ob));
+            assert!(!oa.memory.ablated);
+            assert!(ob.memory.ablated);
+        }
+        // RNG streams identical (no draws consumed by the flag).
+        let mut ra = wa.rng.clone();
+        let mut rb = wb.rng.clone();
+        for _ in 0..16 {
+            assert_eq!(ra.next_u64(), rb.next_u64());
+        }
+        // Same seed -> identical event streams so far.
+        let ea: Vec<_> = wa
+            .events
+            .ring
+            .iter()
+            .map(|e| (e.tick, e.kind.as_str(), e.subject, e.x, e.y))
+            .collect();
+        let eb: Vec<_> = wb
+            .events
+            .ring
+            .iter()
+            .map(|e| (e.tick, e.kind.as_str(), e.subject, e.x, e.y))
+            .collect();
+        assert_eq!(ea, eb);
+    }
+
+    /// Manipulation check: in an ablated run NO organism ever accumulates
+    /// spatial or episodic memory, while a control run with the same seed
+    /// does — proving the flag actually gates the memory path end-to-end.
+    #[test]
+    fn ablated_world_memory_stays_empty_control_populates() {
+        let mut cfg = SimConfig::default();
+        cfg.seed = 7;
+        cfg.courtship_base_prob = 0.0; // keep populations fixed for the check
+        let mut ablated = cfg.clone();
+        ablated.memory_ablated = true;
+
+        let mut wa = World::new(cfg);
+        wa.spawn_initial();
+        let mut wb = World::new(ablated);
+        wb.spawn_initial();
+
+        for _ in 0..300 {
+            wa.step();
+            wb.step();
+        }
+        for org in wb.organisms.iter() {
+            assert!(org.memory.episodes.is_empty(), "ablated: no episodes");
+            assert!(org.memory.spatial.food.is_none(), "ablated: no food cache");
+            assert!(org.memory.spatial.water.is_none(), "ablated: no water cache");
+            assert_eq!(org.memory.n_food_found, 0);
+        }
+        let control_uses_memory = wa.organisms.iter().any(|o| {
+            !o.memory.episodes.is_empty()
+                || o.memory.spatial.food.is_some()
+                || o.memory.spatial.water.is_some()
+                || o.memory.n_food_found > 0
+        });
+        assert!(
+            control_uses_memory,
+            "control run must populate memory within 300 ticks"
+        );
+    }
+
+    /// Consume telemetry: successful Eat/Drink emits a Consume event at
+    /// the resource position with the take amount (arm-independent
+    /// ground truth for rediscovery/return/intake metrics).
+    #[test]
+    fn consume_events_carry_position_and_amount() {
+        let mut cfg = SimConfig::default();
+        cfg.seed = 3;
+        let mut world = World::new(cfg);
+        world.spawn_initial();
+        let j = world
+            .resources
+            .iter()
+            .position(|r| r.kind == ResKind::Food && r.amount > 25.0)
+            .unwrap();
+        let (rx, ry) = (world.resources[j].x, world.resources[j].y);
+        let mut a = world.organisms[0].clone();
+        a.x = rx;
+        a.y = ry;
+        a.vitals.hunger = 90.0;
+        world.organisms.clear();
+        world.organisms.push(a);
+        world.spatial.rebuild(&world.organisms);
+
+        let mut rng = Rng::new(11);
+        let obs = crate::perception::Observation::default();
+        let base = world
+            .events
+            .ring
+            .iter()
+            .filter(|e| e.kind == EventKind::Consume)
+            .count();
+        apply_action(
+            Action::Gather,
+            0,
+            &mut world.organisms,
+            &mut world.resources,
+            &world.spatial,
+            &mut world.events,
+            &world.cfg,
+            &mut rng,
+            50,
+            &obs,
+        );
+        let cons: Vec<_> = world
+            .events
+            .ring
+            .iter()
+            .filter(|e| e.kind == EventKind::Consume)
+            .collect();
+        assert_eq!(cons.len(), base + 1, "one consume event per successful eat");
+        let e = cons.last().unwrap();
+        assert_eq!(e.subject, world.organisms[0].id);
+        assert_eq!(e.x, rx);
+        assert_eq!(e.y, ry);
+        assert!(e.text.contains("ate food (take="), "text: {}", e.text);
     }
 }
