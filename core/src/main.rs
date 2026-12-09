@@ -172,13 +172,13 @@ fn run_headless(args: &Args, cfg: &SimConfig, world: &mut World) {
             }
         }
         if i % 500 == 0 {
-            if let Err(e) = persist.sync_events(&world.events) {
+            if let Err(e) = persist.sync_events(&mut world.events) {
                 eprintln!("[aether] events error: {e}");
                 break;
             }
         }
     }
-    if let Err(e) = persist.sync_events(&world.events) {
+    if let Err(e) = persist.sync_events(&mut world.events) {
         eprintln!("[aether] events error: {e}");
     }
     if let Err(e) = persist.finalize(world) {
@@ -195,6 +195,11 @@ fn run_headless(args: &Args, cfg: &SimConfig, world: &mut World) {
         world.tick as f64 / elapsed.as_secs_f64().max(1e-6),
     ));
     summary.push("total_births", Value::num(world.stats.total_births as f64));
+    // Independent event counter vs persisted count (B1 verification).
+    summary.push("events_total", Value::num(world.events.total as f64));
+    if let Ok(n) = std::fs::metadata(&args.db).map(|m| m.len()) {
+        let _ = n;
+    }
     summary.push("total_deaths", Value::num(world.stats.total_deaths as f64));
     summary.push("population", Value::num(world.organisms.len() as f64));
     if let Some(s) = &latest {

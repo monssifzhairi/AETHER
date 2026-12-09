@@ -63,6 +63,7 @@ pub struct Body {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeathCause {
     Starvation,
+    Dehydration,
     Trauma,
     OldAge,
 }
@@ -71,6 +72,7 @@ impl DeathCause {
     pub fn as_str(&self) -> &'static str {
         match self {
             DeathCause::Starvation => "starvation",
+            DeathCause::Dehydration => "dehydration",
             DeathCause::Trauma => "trauma",
             DeathCause::OldAge => "old_age",
         }
@@ -132,6 +134,10 @@ pub struct Organism {
     pub last_action: Action,
     pub target_org: Option<u64>,
     pub damage_cooldown: u32,
+    /// B3: set once the maturity event has been emitted (no duplicates).
+    pub maturity_announced: bool,
+    /// B8: tick of the last logged signal event (telemetry cooldown).
+    pub last_signal_event: Option<u64>,
     pub signal_pattern: f32,
     /// Set when metabolism kills this organism this tick (read by world.step).
     pub death_cause: Option<DeathCause>,
@@ -193,6 +199,8 @@ impl Organism {
             last_action: Action::Idle,
             target_org: None,
             damage_cooldown: 0,
+            maturity_announced: false,
+            last_signal_event: None,
             signal_pattern,
             death_cause: None,
             rng,
@@ -263,7 +271,15 @@ impl Organism {
         v.health = v.health.clamp(0.0, 100.0);
 
         if v.health <= 0.0 {
-            if v.hunger >= 85.0 || v.thirst >= 85.0 || v.energy <= 0.0 {
+            // B4 fix: classify by the binding lethal pressure. Thirst at or
+            // above hunger (both >= 85) is dehydration; otherwise hunger>=85
+            // or exhaustion (energy<=0) remains starvation; injury-only
+            // health loss remains trauma. Note: energy<=0 with sub-lethal
+            // hunger/thirst still reports starvation (known limitation).
+            if v.thirst >= 85.0 && v.thirst >= v.hunger {
+                return Some(DeathCause::Dehydration);
+            }
+            if v.hunger >= 85.0 || v.energy <= 0.0 {
                 return Some(DeathCause::Starvation);
             }
             return Some(DeathCause::Trauma);
@@ -361,5 +377,71 @@ mod tests {
             o.metabolize(&cfg, t, 0.6);
         }
         assert!(o.vitals.fatigue < 80.0);
+    }
+}
+
+#[cfg(test)]
+mod b4_death_cause_tests {
+    use super::*;
+
+    fn org_with(hunger: f32, thirst: f32, energy: f32, health: f32) -> Organism {
+        let mut o = Organism::new(
+            1,
+            10.0,
+            10.0,
+            0,
+            0,
+            [0, 0],
+            Genome::random(&mut Rng::new(1)),
+            &mut Rng::new(2),
+        );
+        o.vitals.hunger = hunger;
+        o.vitals.thirst = thirst;
+        o.vitals.energy = energy;
+        o.vitals.health = health;
+        o
+    }
+
+    #[test]
+    fn dehydration_is_not_starvation() {
+        // Lethal thirst with moderate hunger -> Dehydration (B4 regression).
+        let mut o = org_with(50.0, 95.0, 60.0, 0.01);
+        let cfg = SimConfig::default();
+        assert_eq!(o.metabolize(&cfg, 100, 1.0), Some(DeathCause::Dehydration));
+        assert_eq!(DeathCause::Dehydration.as_str(), "dehydration");
+    }
+
+    #[test]
+    fn starvation_still_classified() {
+        let mut o = org_with(95.0, 50.0, 60.0, 0.01);
+        let cfg = SimConfig::default();
+        assert_eq!(o.metabolize(&cfg, 100, 1.0), Some(DeathCause::Starvation));
+    }
+
+    #[test]
+    fn thirstier_wins_dual_lethal_needs() {
+        // Both >= 85: the higher (more binding) pressure decides.
+        let mut o = org_with(90.0, 97.0, 60.0, 0.01);
+        let cfg = SimConfig::default();
+        assert_eq!(o.metabolize(&cfg, 100, 1.0), Some(DeathCause::Dehydration));
+
+        let mut o = org_with(97.0, 90.0, 60.0, 0.01);
+        assert_eq!(o.metabolize(&cfg, 100, 1.0), Some(DeathCause::Starvation));
+    }
+
+    #[test]
+    fn exhaustion_without_lethal_needs_is_starvation() {
+        let mut o = org_with(40.0, 40.0, 0.0, 0.01);
+        let cfg = SimConfig::default();
+        assert_eq!(o.metabolize(&cfg, 100, 1.0), Some(DeathCause::Starvation));
+    }
+
+    #[test]
+    fn injury_only_health_loss_is_trauma() {
+        // Health already at 0 from external injury; needs are sub-lethal
+        // (hunger exactly 70 -> no starvation drain), energy positive.
+        let mut o = org_with(70.0, 50.0, 60.0, 0.0);
+        let cfg = SimConfig::default();
+        assert_eq!(o.metabolize(&cfg, 100, 1.0), Some(DeathCause::Trauma));
     }
 }

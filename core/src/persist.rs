@@ -4,7 +4,7 @@
 //! Tables: `runs`, `snapshots`, `events`, `organisms` (see docs/ARCHITECTURE.md).
 
 use crate::config::SimConfig;
-use crate::events::EventLog;
+use crate::events::{Event, EventLog};
 use crate::json::Value;
 use crate::stats::TickStats;
 use crate::world::World;
@@ -370,11 +370,19 @@ impl Persist {
     }
 
     /// Insert all events newer than the last persisted sequence.
-    pub fn sync_events(&mut self, log: &EventLog) -> Result<(), String> {
+    ///
+    /// B1 fix: drains BOTH the overflow buffer (events evicted from the live
+    /// ring before a sync) and the ring itself, so no event is ever lost to
+    /// ring-buffer overflow or a delayed sync. Removal from the overflow
+    /// buffer happens only after a successful database write; `INSERT OR
+    /// IGNORE` deduplicates retries.
+    pub fn sync_events(&mut self, log: &mut EventLog) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
         }
-        let fresh: Vec<_> = log.since(self.last_event_seq);
+        let since = self.last_event_seq;
+        let mut fresh: Vec<Event> = log.pending_events_since(since);
+        fresh.extend(log.since(since).into_iter().cloned());
         if fresh.is_empty() {
             return Ok(());
         }
@@ -382,7 +390,7 @@ impl Persist {
             "INSERT OR IGNORE INTO events (run_id, seq, tick, kind, subject, target, x, y, text)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?;
-        for e in fresh {
+        for e in &fresh {
             stmt.reset()?;
             stmt.bind_i64(1, self.run_id)?;
             stmt.bind_i64(2, e.seq as i64)?;
@@ -394,8 +402,13 @@ impl Persist {
             stmt.bind_f64(8, e.y as f64)?;
             stmt.bind_str(9, &e.text)?;
             stmt.next_row()?;
-            self.last_event_seq = e.seq;
         }
+        // Advance only after the whole batch succeeded, then release the
+        // overflow buffer entries this batch covered.
+        if let Some(max) = fresh.iter().map(|e| e.seq).max() {
+            self.last_event_seq = self.last_event_seq.max(max);
+        }
+        log.confirm_persisted(self.last_event_seq);
         Ok(())
     }
 
@@ -438,16 +451,24 @@ impl Persist {
     }
 
     /// Finalize the run: current population + status.
-    pub fn finalize(&mut self, world: &World) -> Result<(), String> {
+    pub fn finalize(&mut self, world: &mut World) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
         }
-        self.sync_events(&world.events)?;
+        self.sync_events(&mut world.events)?;
         if let Some(s) = world.stats.latest() {
             self.sync_snapshot_force(s)?;
         }
-        // Replace organism rows with the final population.
-        self.db.exec("DELETE FROM organisms")?;
+        // Replace THIS run's organism rows with its final population.
+        // B5 fix: scope the delete to run_id so finalizing one run can
+        // never delete or modify another run's rows.
+        {
+            let mut stmt = self
+                .db
+                .prepare("DELETE FROM organisms WHERE run_id = ?")?;
+            stmt.bind_i64(1, self.run_id)?;
+            stmt.next_row()?;
+        }
         let mut stmt = self.db.prepare(
             "INSERT INTO organisms
              (run_id, id, name, generation, birth_tick, age, alive, death_cause,
@@ -539,9 +560,9 @@ mod tests {
             for _ in 0..30 {
                 world.step();
                 p.sync_snapshot(world.stats.latest().unwrap()).unwrap();
-                p.sync_events(&world.events).unwrap();
+                p.sync_events(&mut world.events).unwrap();
             }
-            p.finalize(&world).unwrap();
+            p.finalize(&mut world).unwrap();
             let summary = p.read_summary().unwrap();
             assert!(summary.get("snapshots").unwrap().as_f64().unwrap() >= 5.0);
             assert!(summary.get("events").unwrap().as_f64().unwrap() > 10.0);
@@ -571,7 +592,65 @@ mod tests {
         world.spawn_initial();
         world.step();
         p.sync_snapshot(world.stats.latest().unwrap()).unwrap();
-        p.sync_events(&world.events).unwrap();
-        p.finalize(&world).unwrap();
+        p.sync_events(&mut world.events).unwrap();
+        p.finalize(&mut world).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod b5_scope_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> String {
+        let dir = std::env::temp_dir();
+        format!("{}/aether_b5_{name}_{}.db", dir.display(), std::process::id())
+    }
+
+    #[test]
+    fn finalize_only_touches_own_run() {
+        let path = tmp("scope");
+        let _ = std::fs::remove_file(&path);
+
+        // Run 1: default population.
+        let cfg1 = SimConfig::default();
+        {
+            let mut p = Persist::open(&path, &cfg1, 100).unwrap();
+            assert_eq!(p.run_id(), 1);
+            let mut w = World::new(cfg1.clone());
+            w.spawn_initial();
+            p.finalize(&mut w).unwrap();
+        }
+        // Run 2: same database, different population (7 organisms).
+        let cfg2 = {
+            let mut c = SimConfig::default();
+            c.seed = 999;
+            c.initial_population = 7;
+            c
+        };
+        {
+            let mut p = Persist::open(&path, &cfg2, 100).unwrap();
+            assert_eq!(p.run_id(), 2);
+            let mut w = World::new(cfg2.clone());
+            w.spawn_initial();
+            p.finalize(&mut w).unwrap();
+        }
+
+        // Regression: run 1's rows must survive run 2's finalize.
+        let db = Db::open(&path).unwrap();
+        let mut stmt = db
+            .prepare("SELECT COUNT(*) FROM organisms WHERE run_id = 1")
+            .unwrap();
+        assert!(stmt.next_row().unwrap());
+        assert_eq!(
+            stmt.col_i64(0),
+            SimConfig::default().initial_population as i64,
+            "B5 regression: run 1 organisms deleted by run 2 finalize"
+        );
+        let mut stmt = db
+            .prepare("SELECT COUNT(*) FROM organisms WHERE run_id = 2")
+            .unwrap();
+        assert!(stmt.next_row().unwrap());
+        assert_eq!(stmt.col_i64(0), 7, "run 2 wrote its own population");
+        let _ = std::fs::remove_file(&path);
     }
 }

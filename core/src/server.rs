@@ -231,7 +231,7 @@ pub fn run(
         if last_event_sync.elapsed() >= Duration::from_millis(500) {
             last_event_sync = Instant::now();
             if let Some(p) = persist.as_mut() {
-                let _ = p.sync_events(&world.events);
+                let _ = p.sync_events(&mut world.events);
             }
         }
 
@@ -248,7 +248,7 @@ pub fn run(
 
     // shutdown
     if let Some(p) = persist.as_mut() {
-        if let Err(e) = p.finalize(&world) {
+        if let Err(e) = p.finalize(&mut world) {
             eprintln!("[aether] persist finalize error: {e}");
         } else {
             eprintln!("[aether] run persisted (run_id={})", p.run_id());

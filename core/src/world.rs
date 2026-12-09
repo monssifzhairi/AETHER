@@ -339,6 +339,26 @@ impl World {
 
             let obs = observe(&organisms[i], organisms, resources, spatial, light);
             let mature = organisms[i].mature(cfg, tick);
+            // B3 fix: emit the maturity event exactly once per organism.
+            if mature && !organisms[i].maturity_announced {
+                organisms[i].maturity_announced = true;
+                let name = organisms[i].name.clone();
+                let gen = organisms[i].generation;
+                let (mid, mx, my) = (
+                    organisms[i].id,
+                    organisms[i].x,
+                    organisms[i].y,
+                );
+                events.push(
+                    tick,
+                    EventKind::Maturity,
+                    mid,
+                    None,
+                    mx,
+                    my,
+                    format!("{name} reaches maturity (gen {gen})"),
+                );
+            }
             decision::remember_observations(&mut organisms[i], &obs, tick);
             let goal = decision::select_goal(&organisms[i], &obs, mature, tick);
             let action = decision::decide(&mut organisms[i], &obs, goal, mature, tick);
@@ -866,7 +886,7 @@ fn apply_action(
             org.resting = true;
         }
         Action::Signal => {
-            let (sid, sx, sy, pattern, hearing, sname) = {
+            let (sid, sx, sy, pattern, hearing, sname, last_evt) = {
                 let org = &organisms[org_idx];
                 (
                     org.id,
@@ -875,21 +895,36 @@ fn apply_action(
                     org.signal_pattern,
                     110.0 + org.genome.signal_strength() * 170.0,
                     org.name.clone(),
+                    org.last_signal_event,
                 )
             };
-            events.push(
-                tick,
-                EventKind::Signal,
-                sid,
-                None,
-                sx,
-                sy,
-                format!("{sname} signals ({pattern:.2})"),
-            );
-            for id in spatial.query_radius(sx, sy, hearing) {
-                if id == sid {
-                    continue;
-                }
+            let listeners: Vec<u64> = spatial
+                .query_radius(sx, sy, hearing)
+                .into_iter()
+                .filter(|&id| id != sid)
+                .collect();
+            // B8 fix: telemetry only. The action itself is unchanged
+            // (cost is charged below, listener memories always update);
+            // a signal becomes a *world event* only when somebody can
+            // actually hear it and the subject hasn't logged one within
+            // the last 60 ticks. This stops event-log flooding (~5/tick)
+            // without touching behavior or learning.
+            let cooldown_ok = last_evt
+                .map(|t| tick.saturating_sub(t) >= 60)
+                .unwrap_or(true);
+            if !listeners.is_empty() && cooldown_ok {
+                events.push(
+                    tick,
+                    EventKind::Signal,
+                    sid,
+                    None,
+                    sx,
+                    sy,
+                    format!("{sname} signals ({pattern:.2})"),
+                );
+                organisms[org_idx].last_signal_event = Some(tick);
+            }
+            for id in listeners {
                 if let Some(li) = organisms.iter().position(|o| o.id == id) {
                     let listener = &mut organisms[li];
                     listener.memory.remember(Episode {
@@ -1043,5 +1078,132 @@ mod tests {
             assert!(o.x >= 0.0 && o.x <= w.cfg.width);
             assert!(o.y >= 0.0 && o.y <= w.cfg.height);
         }
+    }
+}
+
+#[cfg(test)]
+mod b3_b8_tests {
+    use super::*;
+    use crate::config::SimConfig;
+    use crate::perception::Observation;
+
+    fn signal_events(w: &World) -> usize {
+        w.events
+            .ring
+            .iter()
+            .filter(|e| e.kind == EventKind::Signal)
+            .count()
+    }
+
+    fn maturity_events(w: &World) -> Vec<u64> {
+        w.events
+            .ring
+            .iter()
+            .filter(|e| e.kind == EventKind::Maturity)
+            .map(|e| e.subject)
+            .collect()
+    }
+
+    /// B3 regression: maturity events fire exactly once per organism.
+    #[test]
+    fn maturity_event_fires_once_per_organism() {
+        let mut cfg = SimConfig::default();
+        cfg.maturity_age_ticks = 10; // crossing at age 5..15 ticks
+        cfg.courtship_base_prob = 0.0; // no newborns during the window
+        cfg.event_history = 5000; // keep every event in the ring
+        let mut world = World::new(cfg);
+        world.spawn_initial();
+        let n = world.organisms.len();
+
+        for _ in 0..40 {
+            world.step();
+        }
+        let mats = maturity_events(&world);
+        assert_eq!(mats.len(), n, "one maturity event per founder");
+        let mut uniq = mats.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), n, "no duplicate maturity events");
+        assert!(
+            world.events.ring.iter().filter(|e| e.kind == EventKind::Maturity)
+                .all(|e| e.text.contains("reaches maturity"))
+        );
+
+        // Stepping much later must not re-announce.
+        for _ in 0..60 {
+            world.step();
+        }
+        assert_eq!(maturity_events(&world).len(), n, "no re-emission");
+    }
+
+    /// B8 regression: a signal with no listener, or logged within the
+    /// 60-tick telemetry cooldown, produces NO event — while listener
+    /// memory effects and the action itself remain unchanged.
+    #[test]
+    fn signal_event_needs_audience_and_respects_cooldown() {
+        let mut cfg = SimConfig::default();
+        cfg.event_history = 5000;
+        let mut world = World::new(cfg);
+        world.spawn_initial();
+
+        // Keep a single organism at a known position.
+        let mut a = world.organisms[0].clone();
+        a.x = 500.0;
+        a.y = 400.0;
+        world.organisms.clear();
+        world.organisms.push(a);
+        world.spatial.rebuild(&world.organisms);
+        let base = signal_events(&world);
+
+        let mut rng = Rng::new(7);
+        let obs = Observation::default();
+
+        // Solo: action executes (cost charged) but no event fires.
+        apply_action(
+            Action::Signal, 0, &mut world.organisms, &mut world.resources,
+            &world.spatial, &mut world.events, &world.cfg, &mut rng, 100, &obs,
+        );
+        assert_eq!(signal_events(&world), base, "no audience -> no event");
+        assert!(world.organisms[0].last_signal_event.is_none());
+
+        // Add a listener within hearing range.
+        let mut b = world.organisms[0].clone();
+        b.id = 999;
+        b.x = 520.0;
+        b.y = 400.0;
+        b.memory.n_signals_received = 0;
+        world.organisms.push(b);
+        world.spatial.rebuild(&world.organisms);
+
+        apply_action(
+            Action::Signal, 0, &mut world.organisms, &mut world.resources,
+            &world.spatial, &mut world.events, &world.cfg, &mut rng, 100, &obs,
+        );
+        assert_eq!(signal_events(&world), base + 1, "audience logs event");
+        assert_eq!(world.organisms[0].last_signal_event, Some(100));
+        assert_eq!(world.organisms[1].memory.n_signals_received, 1);
+
+        // Same tick again: telemetry suppressed, listener still receives.
+        apply_action(
+            Action::Signal, 0, &mut world.organisms, &mut world.resources,
+            &world.spatial, &mut world.events, &world.cfg, &mut rng, 100, &obs,
+        );
+        assert_eq!(
+            signal_events(&world),
+            base + 1,
+            "cooldown suppresses duplicate telemetry"
+        );
+        assert_eq!(
+            world.organisms[1].memory.n_signals_received,
+            2,
+            "listener effects are NOT gated by the telemetry cooldown"
+        );
+
+        // After the cooldown window the event fires again.
+        apply_action(
+            Action::Signal, 0, &mut world.organisms, &mut world.resources,
+            &world.spatial, &mut world.events, &world.cfg, &mut rng, 160, &obs,
+        );
+        assert_eq!(signal_events(&world), base + 2, "cooldown expired");
     }
 }

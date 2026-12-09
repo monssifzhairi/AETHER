@@ -95,7 +95,13 @@ pub fn goal_utilities(org: &Organism, obs: &Observation, mature: bool, tick: u64
         * (0.25 + g.curiosity() * 1.1)
         * (0.55 + 0.45 * (1.0 - food_fresh.max(water_fresh)));
 
-    // Approach — sociability gated by safety and friendly context
+    // Approach — sociability gated by safety and friendly context.
+    // B6 investigation: this utility is structurally reachable (see
+    // b6_approach_characterization tests) but intentionally subordinate
+    // to need pressures — population-wide counts show 6..238 selections
+    // per 25k-tick run, which is why forager-biased probe samples of
+    // ~335k decisions can easily observe zero. No formula change: the
+    // audit's "unreachable" claim was a measurement artifact.
     u[4] = g.sociability()
         * (0.35 + org.memory.friendly_count() as f32 * 0.12)
         * (0.4 + energy)
@@ -347,5 +353,107 @@ mod tests {
             "sociability must raise approach utility"
         );
         let _ = Genome::random(&mut Rng::new(1));
+    }
+}
+
+#[cfg(test)]
+mod b6_approach_characterization {
+    //! B6 characterization: Goal::Approach IS structurally reachable.
+    //! The audit observed 0/335,656 probe samples; population-wide
+    //! goal_counts show 6..238 selections per 25k-tick run, so the probe
+    //! (biased toward recent foragers) simply missed them. These tests
+    //! pin the reachable regime: extreme sociability, calm needs,
+    //! friendly company, minimized competitors.
+
+    use super::*;
+    use crate::config::SimConfig;
+    use crate::perception::{Observation, OrgCue};
+    use crate::world::World;
+
+    fn calm_org() -> Organism {
+        let cfg = SimConfig::default();
+        let mut world = World::new(cfg);
+        world.spawn_initial();
+        let mut org = world.organisms[0].clone();
+        org.genome.set_by_name("sociability", 1.0);
+        org.genome.set_by_name("curiosity", 0.0);
+        org.genome.set_by_name("persistence", 0.0);
+        org.vitals.hunger = 8.0;
+        org.vitals.thirst = 8.0;
+        org.vitals.fatigue = 8.0;
+        org.vitals.energy = 90.0;
+        org.goal = Goal::Idle;
+        org
+    }
+
+    fn cue(tag: f32) -> OrgCue {
+        OrgCue {
+            id: 42,
+            idx: 1,
+            dist: 40.0,
+            bearing: 0.3,
+            energy_frac: 0.8,
+            tag,
+            apparent_size: 1.0,
+        }
+    }
+
+    #[test]
+    fn approach_is_selectable_when_calm_with_company() {
+        let org = calm_org();
+        let mut obs = Observation::default();
+        obs.orgs.push(cue(0.5));
+        assert_eq!(
+            select_goal(&org, &obs, false, 500),
+            Goal::Approach,
+            "B6 characterization: Approach must be selectable in its regime"
+        );
+    }
+
+    #[test]
+    fn crisis_needs_override_approach() {
+        let mut org = calm_org();
+        let mut obs = Observation::default();
+        obs.orgs.push(cue(0.5));
+        org.vitals.hunger = 95.0;
+        assert_eq!(select_goal(&org, &obs, false, 500), Goal::Eat);
+        org.vitals.hunger = 8.0;
+        org.vitals.thirst = 95.0;
+        assert_eq!(select_goal(&org, &obs, false, 500), Goal::Drink);
+    }
+
+    #[test]
+    fn hostile_company_suppresses_approach() {
+        let org = calm_org();
+        let mut obs = Observation::default();
+        obs.orgs.push(cue(-0.6));
+        assert_ne!(select_goal(&org, &obs, false, 500), Goal::Approach);
+    }
+
+    #[test]
+    fn approach_utilities_finite_and_sociability_scaled() {
+        let mut shy = calm_org();
+        shy.genome.set_by_name("sociability", 0.0);
+        let bold = calm_org();
+        let mut obs = Observation::default();
+        obs.orgs.push(cue(0.5));
+        let us = goal_utilities(&shy, &obs, false, 500);
+        let ub = goal_utilities(&bold, &obs, false, 500);
+        assert!(us.iter().all(|x| x.is_finite()));
+        assert!(ub.iter().all(|x| x.is_finite()));
+        assert!(ub[Goal::Approach.idx()] > us[Goal::Approach.idx()]);
+    }
+
+    #[test]
+    fn approach_never_wins_under_crisis_utilities() {
+        // A hungry organism must never select Approach regardless of
+        // sociability — need pressures dominate by construction.
+        let mut org = calm_org();
+        org.vitals.hunger = 99.0;
+        for tag in [0.9f32, 0.0, -0.5] {
+            let mut obs = Observation::default();
+            obs.orgs.push(cue(tag));
+            assert_ne!(select_goal(&org, &obs, false, 500), Goal::Approach);
+        }
     }
 }

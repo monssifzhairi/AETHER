@@ -178,8 +178,8 @@ fn persistence_roundtrip_across_runs() {
                 p.sync_snapshot(w.stats.latest().unwrap()).unwrap();
             }
         }
-        p.sync_events(&w.events).unwrap();
-        p.finalize(&w).unwrap();
+        p.sync_events(&mut w.events).unwrap();
+        p.finalize(&mut w).unwrap();
         let summary = p.read_summary().unwrap();
         assert!(summary.get("snapshots").unwrap().as_f64().unwrap() >= 50.0);
     }
@@ -219,5 +219,54 @@ fn persistence_roundtrip_across_runs() {
     let cfg_json = stmt.col_str(2);
     assert!(cfg_json.contains("initial_population"));
 
+    let _ = std::fs::remove_file(&path);
+}
+
+/// B1 regression: with a tiny event ring (8) and infrequent syncs (every
+/// 50 ticks), the signal-flooded event stream must still persist EXACTLY
+/// `world.events.total` rows — ring overflow may evict from the live ring
+/// but never from the database.
+#[test]
+fn no_event_loss_under_overflow() {
+    let path = format!(
+        "{}/aether_b1_overflow_{}.db",
+        std::env::temp_dir().display(),
+        std::process::id()
+    );
+    let _ = std::fs::remove_file(&path);
+
+    let mut cfg = SimConfig::default();
+    cfg.event_history = 8; // ring smaller than a single tick's events
+    cfg.initial_population = 20;
+    let total: u64;
+    {
+        let mut p = Persist::open(&path, &cfg, 50).unwrap();
+        let mut w = World::new(cfg.clone());
+        w.spawn_initial();
+        for i in 0..600u64 {
+            w.step();
+            if i % 50 == 0 {
+                p.sync_events(&mut w.events).unwrap();
+            }
+        }
+        p.sync_events(&mut w.events).unwrap();
+        total = w.events.total;
+        assert!(w.events.ring.len() <= 8, "ring bound respected");
+        assert_eq!(
+            w.events.overflow_drops, 0,
+            "persisted run must never hit the hard safety cap"
+        );
+        p.finalize(&mut w).unwrap();
+    }
+
+    let db = aether_core::persist::Db::open(&path).unwrap();
+    let mut stmt = db.prepare("SELECT COUNT(*) FROM events").unwrap();
+    assert!(stmt.next_row().unwrap());
+    assert_eq!(
+        stmt.col_i64(0) as u64,
+        total,
+        "B1 regression: persisted event rows must equal the independent \
+         EventLog.total counter even under ring overflow"
+    );
     let _ = std::fs::remove_file(&path);
 }
