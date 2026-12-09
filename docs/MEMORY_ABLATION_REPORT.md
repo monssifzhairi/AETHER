@@ -49,8 +49,8 @@ emitted unconditionally — telemetry only), snapshots, and `goal_counts`:
 - **Rediscovery time** — per organism+kind, ticks between consecutive *finds* (first feed ever
   within 140 px of a location; 140 px = the sim's own discovery radius).
 - **Return** — fed at a location before (same kind, ≤140 px) **and** since the most recent
-  consume within 140 px of that location the organism consumed >100… (>140 px) elsewhere:
-  left and came back. `return_share` = returns / (finds + returns) — the share of
+  consume within 140 px of that location (either kind) the organism consumed at a
+  location >140 px away: it left and came back. `return_share` = returns / (finds + returns) — the share of
   *arrivals at feeding locations* that are revisits. `stay` = feeding again with no
   intervening feed elsewhere.
 - **Energy efficiency** — late-phase (≥75% of run) mean reward ÷ food intake per 1,000
