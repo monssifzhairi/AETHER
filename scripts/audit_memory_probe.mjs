@@ -9,7 +9,11 @@ import { writeFileSync } from "node:fs";
 
 const args = process.argv.slice(2);
 let port = 9103;
-for (let i = 0; i < args.length; i++) if (args[i] === "--port") port = Number(args[++i]);
+let outPath = "data/audit/memory_probe.json";
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--port") port = Number(args[++i]);
+  if (args[i] === "--out") outPath = args[++i];
+}
 const url = `ws://127.0.0.1:${port}/ws`;
 const TARGET_TICK = 20000;
 
@@ -87,10 +91,10 @@ ws.send(JSON.stringify({ t: "quit" }));
 await sleep(600);
 ws.close();
 writeFileSync(
-  "data/audit/memory_probe.json",
+  outPath,
   JSON.stringify({ discoveries, subjectSamples, popSamples }, null, 1)
 );
 console.log(
-  `wrote data/audit/memory_probe.json (${discoveries.length} discoveries, ${subjectSamples.length} subject samples, ${popSamples.length} approach samples)`
+  `wrote ${outPath} (${discoveries.length} discoveries, ${subjectSamples.length} subject samples, ${popSamples.length} approach samples)`
 );
 process.exit(0);
