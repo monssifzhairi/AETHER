@@ -43,19 +43,25 @@ weight every term. The argmax goal shapes the candidate action set; a small
 persistent-gene bonus rewards goal stickiness.
 
 ### 4. Decision (`core/src/brain.rs`, `core/src/decision.rs`)
-- Feature vector (~24 dims): normalized needs, personality, goal one-hot,
-  light level, memory freshness summaries, nearest-neighbor cues.
-- **MLP** 24→16→9 (tanh), weights per organism, random-init from the
+- Feature vector (26 dims): normalized needs, personality, goal one-hot,
+  light level, memory freshness summaries, nearest-neighbor cues, bias.
+- **MLP** 26→16→10 (tanh), weights per organism, random-init from the
   organism's brain RNG (derived from id — deterministic, not inherited).
-- Output = utilities for `{forward, left, right, gather, drink, rest,
-  approach, flee, idle}`; softmax sampling with genome-encoded temperature
-  (exploration) + ε-greedy floor.
+- Output = utilities for `{forward, turn_left, turn_right, gather, drink,
+  rest, approach, flee, signal, idle}`; softmax sampling with
+  genome-encoded temperature (exploration) + ε-greedy floor.
 
-### 5. Action execution (`core/src/action.rs`)
-Continuous parameters (turn rate, thrust) resolved against world physics:
-position integration, spatial-hash separation impulses, resource gather on
-contact, rest state reducing fatigue drain, approach/flee steering toward
-target from memory. Every action costs energy scaled by body size gene.
+### 5. Action execution (`core/src/world.rs::apply_action`)
+Discrete actions resolve against world physics: position integration,
+spatial-hash separation impulses, resource gather/drink on contact, rest
+state reducing fatigue drain, and **goal-parameterized motor primitives**:
+`forward`/`approach` steer toward the target implied by the active goal
+(visible resource → remembered resource location → social target), while
+`flee` steers away from threats and `signal` broadcasts a patterned cue to
+all listeners in hearing radius. Which goal is active, whether to move at
+all, and which primitive to use are all chosen by the utility layer and
+policy — the primitives themselves are reflexes, not behaviors. Every
+action costs energy scaled by body size and metabolism genes.
 
 ### 6. Feedback & learning (`core/src/learning.rs`)
 - **Reward** each step:

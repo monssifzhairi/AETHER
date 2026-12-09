@@ -160,8 +160,8 @@ pub fn observe(
 mod tests {
     use super::*;
     use crate::config::SimConfig;
-    use crate::genes::Genome;
-    use crate::rng::Rng;
+    
+    
     use crate::world::World;
 
     #[test]

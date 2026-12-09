@@ -198,7 +198,7 @@ impl StatsTracker {
         }
         let step = (h.len() / max_points.max(1)).max(1);
         let mut out = Vec::new();
-        for (i, s) in h.iter().enumerate().step_by(step) {
+        for s in h.iter().step_by(step) {
             let mut o = Value::obj();
             o.push("tick", Value::num(s.tick as f64));
             o.push("population", Value::num(s.population as f64));

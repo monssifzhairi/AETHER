@@ -6,7 +6,7 @@
 //! separation/collisions (+ aggression) → rewards/learning → courtship →
 //! stats.
 
-use crate::action::{action_energy_cost, Action, ALL as ALL_ACTIONS};
+use crate::action::{action_energy_cost, Action};
 use crate::config::SimConfig;
 use crate::decision;
 use crate::events::{EventKind, EventLog};
@@ -929,6 +929,7 @@ fn apply_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::ALL as ALL_ACTIONS;
 
     #[test]
     fn light_cycle() {

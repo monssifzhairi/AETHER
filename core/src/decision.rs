@@ -5,7 +5,7 @@
 //! comes from the learned policy with exploration noise.
 
 use crate::action::Action;
-use crate::brain::{self, N_IN};
+use crate::brain::N_IN;
 use crate::memory::MemKind;
 use crate::organism::Organism;
 use crate::perception::Observation;

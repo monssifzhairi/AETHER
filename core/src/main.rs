@@ -224,7 +224,7 @@ fn run_headless(args: &Args, cfg: &SimConfig, world: &mut World) {
     println!("{}", summary.to_string());
 }
 
-fn run_server(args: &Args, cfg: &SimConfig, mut world: World) {
+fn run_server(args: &Args, cfg: &SimConfig, world: World) {
     let persist = if args.no_persist {
         None
     } else {

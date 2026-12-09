@@ -335,7 +335,7 @@ mod tests {
     #[test]
     fn maturity_gate() {
         let cfg = SimConfig::default();
-        let mut o = make(0);
+        let o = make(0);
         assert!(!o.mature(&cfg, 10));
         assert!(o.mature(&cfg, cfg.maturity_age_ticks * 2));
     }
